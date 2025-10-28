@@ -1,0 +1,337 @@
+import SwiftUI
+import Vision
+import UIKit
+
+
+struct ImageSourceWrapper: Identifiable {
+    let id = UUID()
+    let source: UIImagePickerController.SourceType
+}
+struct ContentView: View {
+    @State private var inputImage: UIImage?
+    @State private var imageSource: ImageSourceWrapper?
+    @State private var recognizedText = [(text: String, boundingBox: CGRect, characterRanges: [NSRange])]()
+    @State private var searchText = ""
+    var body: some View {
+        ZStack {
+            Color.white
+                .ignoresSafeArea()
+            
+            VStack(spacing: 0) {
+                // Top section
+                VStack(spacing: 20) {
+                    SearchSection(searchText: $searchText)
+                        .padding(.horizontal)
+                    
+                    Button("Select Photo") {
+                        imageSource = ImageSourceWrapper(source: .photoLibrary)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    
+                    Button("Take Photo") {
+                        if UIImagePickerController.isSourceTypeAvailable(.camera) {
+                            imageSource = ImageSourceWrapper(source: .camera)
+                        } else {
+                            // Fallback to photo library
+                            imageSource = ImageSourceWrapper(source: .photoLibrary)
+                            print("Camera not available. Using Photo Library instead.")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+                .padding(.top)
+                
+                
+                ImageSection(
+                    inputImage: inputImage,
+                    recognizedText: recognizedText,
+                    searchText: searchText,
+                    convertRect: convertVisionToUIKit
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .padding(.horizontal)
+            }
+            .sheet(item: $imageSource, onDismiss: {
+                print("Sheet dismissed. Image is \(inputImage == nil ? "nil" : "set")")
+                if let image = inputImage {
+                    processImage(image)
+                }
+            }) { wrapper in
+                ImagePicker(image: $inputImage, onImagePicked: { image in
+                    inputImage = image
+                }, sourceType: wrapper.source)
+            }
+            .onChange(of: searchText) {
+                updateHighlights()
+            }
+        }
+      
+    }
+
+
+    func convertVisionToUIKit(visionRect: CGRect, imageSize: CGSize, containerSize: CGSize, imageOffset: CGPoint) -> CGRect {
+        let imageX = visionRect.origin.x * imageSize.width
+        let imageY = visionRect.origin.y * imageSize.height
+        let imageWidth = visionRect.width * imageSize.width
+        let imageHeight = visionRect.height * imageSize.height
+        
+        let swiftUIX = imageX
+        let swiftUIY = imageSize.height - imageY - imageHeight
+        
+        let finalX = swiftUIX + imageOffset.x
+        let finalY = swiftUIY + imageOffset.y
+        
+        return CGRect(x: finalX, y: finalY, width: imageWidth, height: imageHeight)
+    }
+    func normalizeImage(_ image: UIImage) -> UIImage {
+        UIGraphicsBeginImageContextWithOptions(image.size, false, image.scale)
+        image.draw(in: CGRect(origin: .zero, size: image.size))
+        let normalizedImage = UIGraphicsGetImageFromCurrentImageContext()!
+        UIGraphicsEndImageContext()
+        return normalizedImage
+    }
+    func processImage(_ image: UIImage) {
+        let normalizedImage = normalizeImage(image)
+        guard let ciImage = CIImage(image: normalizedImage) else { return }
+        let request = VNRecognizeTextRequest { request, error in
+            guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
+            
+            var tempResults = [(text: String, boundingBox: CGRect, characterRanges: [NSRange])]()
+            
+            for observation in observations {
+                if let topCandidate = observation.topCandidates(1).first {
+                    let text = topCandidate.string
+                    let ranges = findMatchingRanges(in: text, searchText: searchText)
+                    tempResults.append((text: text, boundingBox: observation.boundingBox, characterRanges: ranges))
+                }
+            }
+            
+            DispatchQueue.main.async {
+                recognizedText = tempResults
+            }
+        }
+        
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        
+        let handler = VNImageRequestHandler(ciImage: ciImage, options: [:])
+        try? handler.perform([request])
+    }
+    func updateHighlights() {
+        recognizedText = recognizedText.map { item in
+            let ranges = findMatchingRanges(in: item.text, searchText: searchText)
+            return (text: item.text, boundingBox: item.boundingBox, characterRanges: ranges)
+        }
+    }
+    func findMatchingRanges(in text: String, searchText: String) -> [NSRange] {
+        guard !searchText.isEmpty else { return [] }
+        
+        var ranges: [NSRange] = []
+        let nsText = text as NSString
+        let searchOptions: NSString.CompareOptions = [.caseInsensitive]
+        var searchRange = NSRange(location: 0, length: nsText.length)
+        
+        while searchRange.location < nsText.length {
+            let foundRange = nsText.range(of: searchText, options: searchOptions, range: searchRange)
+            if foundRange.location != NSNotFound {
+                ranges.append(foundRange)
+                searchRange = NSRange(location: foundRange.location + foundRange.length,
+                                      length: nsText.length - (foundRange.location + foundRange.length))
+            } else {
+                break
+            }
+        }
+        
+        return ranges
+    }
+}
+
+
+struct SearchSection: View {
+    @Binding var searchText: String
+    var body: some View {
+        HStack {
+            Text("Find:")
+                .font(.headline)
+                .foregroundColor(.black)
+            TextField(
+                "",
+                text: $searchText,
+                prompt: Text("Enter number or text").foregroundColor(.gray)
+            )
+            .padding(8)
+            .background(Color.white)
+            .cornerRadius(8)
+            .overlay(
+                RoundedRectangle(cornerRadius: 8)
+                    .stroke(Color.black, lineWidth: 1)
+            )
+            .foregroundColor(.black) // typed text is black
+        }
+        .padding(.horizontal)
+    }
+}
+
+
+struct ImageSection: View {
+    let inputImage: UIImage?
+    let recognizedText: [(text: String, boundingBox: CGRect, characterRanges: [NSRange])]
+    let searchText: String
+    let convertRect: (CGRect, CGSize, CGSize, CGPoint) -> CGRect
+    
+
+
+    private func safeCGRect(x: CGFloat, y: CGFloat, width: CGFloat, height: CGFloat) -> CGRect {
+        let safeX = x.isNaN ? 0 : x
+        let safeY = y.isNaN ? 0 : y
+        let safeWidth = width.isNaN || width <= 0 ? 1 : width
+        let safeHeight = height.isNaN || height <= 0 ? 1 : height
+        return CGRect(x: safeX, y: safeY, width: safeWidth, height: safeHeight)
+    }
+    
+
+
+    private func calculateImageLayout(for geometry: GeometryProxy, image: UIImage) -> (size: CGSize, offset: CGPoint) {
+        let imageAspectRatio = image.size.width / image.size.height
+        let containerAspectRatio = geometry.size.width / geometry.size.height
+        
+        let imageDisplaySize: CGSize
+        let imageOffset: CGPoint
+        
+        if imageAspectRatio > containerAspectRatio {
+            let displayWidth = geometry.size.width
+            let displayHeight = displayWidth / imageAspectRatio
+            imageDisplaySize = CGSize(width: displayWidth, height: displayHeight)
+            imageOffset = CGPoint(x: 0, y: (geometry.size.height - displayHeight) / 2)
+        } else {
+            let displayHeight = geometry.size.height
+            let displayWidth = displayHeight * imageAspectRatio
+            imageDisplaySize = CGSize(width: displayWidth, height: displayHeight)
+            imageOffset = CGPoint(x: (geometry.size.width - displayWidth) / 2, y: 0)
+        }
+        
+        return (imageDisplaySize, imageOffset)
+    }
+    
+
+
+    private func calculateCharacterRect(
+        for range: NSRange,
+        in text: String,
+        textBoundingBox: CGRect,
+        imageDisplaySize: CGSize,
+        containerSize: CGSize,
+        imageOffset: CGPoint
+    ) -> CGRect {
+        let totalLength = text.count
+        guard totalLength > 0 else { return .zero }
+        let startRatio = Double(range.location) / Double(totalLength)
+        let lengthRatio = Double(range.length) / Double(totalLength)
+        let textRect = convertRect(textBoundingBox, imageDisplaySize, containerSize, imageOffset)
+        let charX = textRect.origin.x + (textRect.width * startRatio)
+        let charWidth = textRect.width * lengthRatio
+        return safeCGRect(x: charX, y: textRect.origin.y, width: charWidth, height: textRect.height)
+    }
+    
+
+
+    var body: some View {
+        ZStack {
+            if let image = inputImage {
+                GeometryReader { geo in
+                    let layout = calculateImageLayout(for: geo, image: image)
+                    let imageDisplaySize = layout.size
+                    let imageOffset = layout.offset
+                    let neonPink = Color(red: 1.0, green: 0.0, blue: 0.5)
+                    
+                    ZStack {
+                        Image(uiImage: image)
+                            .resizable()
+                            .scaledToFit()
+                            .frame(width: imageDisplaySize.width, height: imageDisplaySize.height)
+                            .position(x: geo.size.width / 2, y: geo.size.height / 2)
+                        
+                        ForEach(Array(recognizedText.enumerated()), id: \.offset) { _, item in
+                            ForEach(Array(item.characterRanges.enumerated()), id: \.offset) { _, range in
+                                let highlightRect = calculateCharacterRect(
+                                    for: range,
+                                    in: item.text,
+                                    textBoundingBox: item.boundingBox,
+                                    imageDisplaySize: imageDisplaySize,
+                                    containerSize: geo.size,
+                                    imageOffset: imageOffset
+                                )
+                                
+                                Rectangle()
+                                    .stroke(neonPink, lineWidth: 2)
+                                    .background(neonPink.opacity(0.4))
+                                    .frame(width: highlightRect.width, height: highlightRect.height)
+                                    .position(x: highlightRect.midX, y: highlightRect.midY)
+                            }
+                        }
+                    }
+                }
+            } else {
+                Rectangle()
+                    .fill(Color.gray.opacity(0.3))
+                    .frame(height: 400)
+                    .overlay(Text("No Image Selected").foregroundColor(.gray))
+            }
+        }
+        .clipped()
+    }
+}
+
+
+struct ImagePicker: UIViewControllerRepresentable {
+    @Binding var image: UIImage?
+    var onImagePicked: (UIImage) -> Void
+    var sourceType: UIImagePickerController.SourceType = .photoLibrary
+    
+    func makeUIViewController(context: Context) -> UIImagePickerController {
+        let picker = UIImagePickerController()
+        picker.delegate = context.coordinator
+        picker.allowsEditing = false
+        picker.sourceType = sourceType
+        
+       
+        if sourceType == .camera {
+            if UIImagePickerController.isCameraDeviceAvailable(.rear) {
+                picker.cameraDevice = .rear
+            } else if UIImagePickerController.isCameraDeviceAvailable(.front) {
+                picker.cameraDevice = .front
+            } else {
+                picker.sourceType = .photoLibrary
+            }
+        }
+        
+        return picker
+    }
+    func updateUIViewController(_ uiViewController: UIImagePickerController, context: Context) {}
+    
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    
+    class Coordinator: NSObject, UINavigationControllerDelegate, UIImagePickerControllerDelegate {
+        let parent: ImagePicker
+        
+        init(_ parent: ImagePicker) { self.parent = parent }
+        
+        func imagePickerController(_ picker: UIImagePickerController, didFinishPickingMediaWithInfo info: [UIImagePickerController.InfoKey : Any]) {
+            if let uiImage = info[.originalImage] as? UIImage {
+                parent.image = uiImage
+                self.parent.onImagePicked(uiImage)
+            } else {
+                // Image picking failed or was cancelled
+                parent.image = nil
+            }
+            picker.dismiss(animated: true)
+        }
+        
+        func imagePickerControllerDidCancel(_ picker: UIImagePickerController) {
+            picker.dismiss(animated: true)
+        }
+    }
+}
+//Karam is the best :) now off to my next app project...
+
+
